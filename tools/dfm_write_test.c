@@ -111,23 +111,27 @@ static void child_main(void)
             (unsigned long long)(uintptr_t)ro);
     close(f);
 
-    /* 等父进程用驱动写进来，最多 6 秒 */
-    int seen = 0;
+    /* 等父进程用驱动写进来，最多 6 秒：8 字节模式 + 页尾 4 字节 float */
+    int seen = 0, seen_f = 0;
+    float *pf = (float *)(rw + PAGE_SZ - sizeof(float));
     for (int i = 0; i < 300; i++) {
-        if (hexeq(rw, kPat, 8)) { seen = 1; break; }
+        if (!seen && hexeq(rw, kPat, 8)) seen = 1;
+        if (!seen_f && *pf == 123.25f) seen_f = 1;
+        if (seen && seen_f) break;
         struct timespec ts = { 0, 20 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
 
     int rest_intact = 1;
-    for (size_t i = 8; i < PAGE_SZ; i++)
+    for (size_t i = 8; i < PAGE_SZ - sizeof(float); i++)
         if (rw[i] != FILL_BYTE) { rest_intact = 0; break; }
     int ro_intact = (ro[0] == 0x33);
 
-    printf("  [child pid=%d] 看到注入值=%s 第8字节之后未被改动=%s 只读页未被改=%s\n",
-           (int)getpid(), seen ? "是" : "否", rest_intact ? "是" : "否",
-           ro_intact ? "是" : "否");
-    _exit(seen ? 0 : 1);
+    printf("  [child pid=%d] 看到 8 字节注入值=%s，看到 float=%.2f(%s)，第 8 字节~页尾之前未被改动=%s\n",
+           (int)getpid(), seen ? "是" : "否", (double)*pf, seen_f ? "是" : "否",
+           rest_intact ? "是" : "否");
+    fflush(NULL);              /* _exit 不刷 stdio，不刷这行就丢了 */
+    _exit((seen && seen_f) ? 0 : 1);
 }
 
 /* 跨进程读：拿 surfaceflinger 的基址再读它的 ELF 头。
@@ -226,6 +230,7 @@ int main(void)
 
     test_cross_read(fd);
 
+    fflush(NULL);          /* fork 前清一次，免得子进程把父进程的缓冲再打一遍 */
     pid_t child = fork();
     if (child == 0) child_main();
     if (child < 0) { perror("fork"); return 4; }
@@ -293,6 +298,27 @@ int main(void)
             printf("  [note] MEM_IOC_READ 读到 %02x%02x%02x%02x（NC 别名，缓存旧值），"
                    "READ_CACHE 读到 %02x%02x%02x%02x —— 符合两条路径的语义\n",
                    bp[0], bp[1], bp[2], bp[3], bc[0], bc[1], bc[2], bc[3]);
+    }
+
+    /* 3b) float 写入：上帝视角写的就是 float（4 字节），单独验一遍 */
+    {
+        float  fv = 123.25f;
+        uint8_t bf[4];
+        unsigned long long faddr = rw + PAGE_SZ - sizeof(float);
+        memset(bf, 0, sizeof(bf));
+
+        long r = dfm_write(fd, cpid, (void *)(uintptr_t)faddr, sizeof(fv), &fv, 0);
+        int okw = (r == 0);
+        int okr = (dfm_read_cache(fd, cpid, (void *)(uintptr_t)faddr, sizeof(fv), bf) == 0 &&
+                   memcmp(bf, &fv, sizeof(fv)) == 0);
+        if (okw && okr)
+            ok("MEM_IOC_WRITE float(4B) 写入并回读一致（123.25）");
+        else {
+            char m[96];
+            snprintf(m, sizeof(m), "ret=%ld errno=%d 回读=%02x%02x%02x%02x", r, errno,
+                     bf[0], bf[1], bf[2], bf[3]);
+            no("MEM_IOC_WRITE float(4B)", m);
+        }
     }
 
     /* 4) 只读页：默认应被拒（EFAULT），加 flag 才允许 */
