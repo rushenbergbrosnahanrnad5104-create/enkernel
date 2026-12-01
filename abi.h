@@ -72,15 +72,20 @@
 /* Root-only unload request: restore sysfs, close this last driver handle,
  * then use the normal prepare_unload parameter and delete_module. */
 #define DFM_MODULE_IOC_EXPOSE_UNLOAD _IO('D', 47)
-/* Cross-process write through the linear-map alias. buf is the SOURCE buffer
- * in the caller. Same 1..4MiB per-call bound as MEM_IOC_READ.
- * A page that is not resident, or whose leaf entry is read-only, stops the
- * transfer with -EFAULT unless MEM_WRITE_F_VMA_UNWRITABLE is set.
- * Cache coherency: the target's dirty lines are cleaned+invalidated before the
- * store (dc civac) and the store is followed by dsb sy, so the target sees it.
- * COW/file-backed pages are written THROUGH to the shared page: this modifies
- * page cache or another process' copy, exactly like /dev/mem would. */
+/* Cross-process write. buf is the SOURCE buffer in the caller.
+ * Same 1..4MiB per-call bound as MEM_IOC_READ.
+ * Uses get_user_pages_remote(FOLL_WRITE) + kmap, i.e. the same path as the
+ * restricted process-memory session: COW splits normally, so only THIS
+ * process' copy changes; read-only mappings are refused unless
+ * MEM_WRITE_F_VMA_UNWRITABLE is set (adds FOLL_FORCE). Executable pages get an
+ * I-cache sync and file-backed pages are marked dirty, so patch-the-code and
+ * write-into-a-shared-mapping both behave.
+ * -EFAULT when the VMA is missing / VM_IO / VM_PFNMAP / VM_HUGETLB, when the
+ * mapping is read-only without the flag, or when a page cannot be pinned. */
 #define MEM_IOC_WRITE            _IOWR('D', 48, struct mem_write_req)
+/* 编号 4 在当前版本里空缺，从布局看历史上就是 MEM_IOC_WRITE。这里按原样恢复成
+ * mem_rw_req 的兼容入口（flags 视为 0），对旧用户态保持字节兼容。 */
+#define MEM_IOC_WRITE_LEGACY     _IOWR('D', 4, struct mem_rw_req)
 
 #define DFM_CAPABILITIES_ABI_VERSION 1U
 #define DFM_CAP_FUTEX_THREADS    (1ULL << 0)

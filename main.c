@@ -114,6 +114,8 @@ static long drv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         return mem_read_cache(argp);
     case MEM_IOC_WRITE:
         return mem_write(argp);
+    case MEM_IOC_WRITE_LEGACY:
+        return mem_write_legacy(argp);
     case MEM_IOC_GET_PID:
         return mem_get_pid(argp);
     case MEM_IOC_GET_PIDS:

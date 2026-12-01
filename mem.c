@@ -14,6 +14,7 @@
 #include <linux/spinlock.h>
 #include <linux/vmalloc.h>
 #include <linux/highmem.h>
+#include <linux/pagemap.h>
 #include <linux/memblock.h>
 #include <linux/rwsem.h>
 #include <linux/kallsyms.h>
@@ -22,6 +23,7 @@
 #include <asm/pgtable-hwdef.h>
 #include <asm/processor.h>
 #include <asm/cache.h>
+#include <asm/cacheflush.h>
 #ifdef CONFIG_ARM64_PTR_AUTH
 #include <asm/pointer_auth.h>
 #include <asm/sysreg.h>
@@ -1096,8 +1098,7 @@ static unsigned long ____phys_to_virt_nc(unsigned long pa)
 #define CONT_PMD_SIZE PMD_SIZE
 #endif
 
-static unsigned long follow_phys_common(struct mm_struct *mm, unsigned long virt,
-                                        size_t *sz, int require_write)
+static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, size_t *sz)
 {
     pgd_t *pgdp = pgd_offset(mm, virt);
 
@@ -1116,8 +1117,6 @@ static unsigned long follow_phys_common(struct mm_struct *mm, unsigned long virt
         unsigned long pfn = pud_pfn(*pudp);
         if (!pfn)
             return ~0UL;
-        if (require_write && !pud_write(*pudp))
-            return ~0UL;
         if (sz)
             *sz = PUD_SIZE - (virt & ~PUD_MASK);
         return PFN_PHYS(pfn) | (virt & ~PUD_MASK);
@@ -1134,9 +1133,6 @@ static unsigned long follow_phys_common(struct mm_struct *mm, unsigned long virt
         phys_addr_t phys;
 
         if (!pfn)
-            return ~0UL;
-
-        if (require_write && !pmd_write(*pmdp))
             return ~0UL;
 
         if (pmd_cont(*pmdp)) {
@@ -1162,8 +1158,6 @@ static unsigned long follow_phys_common(struct mm_struct *mm, unsigned long virt
 
     pte_t *ptep = pte_offset_kernel(pmdp, virt);
     if (!pte_present(*ptep) || !pte_pfn(*ptep))
-        return ~0UL;
-    if (require_write && !pte_write(*ptep))
         return ~0UL;
 
     {
@@ -1192,13 +1186,6 @@ static unsigned long follow_phys_common(struct mm_struct *mm, unsigned long virt
             *sz = grp_size - offset;
         return phys;
     }
-}
-
-/* 读路径：只要求页存在（保持原有语义，行为完全不变）。 */
-static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt,
-                                      size_t *sz)
-{
-    return follow_phys_common(mm, virt, sz, 0);
 }
 
 /* ---- nc_memrw + access_remote_vm_nc ---- */
@@ -1253,22 +1240,6 @@ static inline unsigned long dcache_min_line(void)
     unsigned long ctr;
     asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
     return 4UL << ((ctr >> 16) & 0xf);
-}
-
-/* 写路径的 cache 维护：把 phys 覆盖到的 cache 行 clean + invalidate。
- * 必须在我们写 NC 别名之前做——否则目标 CPU 上残留的脏行会在之后被回写，
- * 把我们刚写进去的数据盖掉。维护用 cached 别名做 by-VA 操作，
- * 对 NC 别名做维护没有意义。 */
-static void dcache_civac(unsigned long phys, size_t len)
-{
-    unsigned long line = dcache_min_line();
-    unsigned long va = (unsigned long)phys_to_virt(phys);
-    unsigned long s = va & ~(line - 1);
-    unsigned long e = (va + len + line - 1) & ~(line - 1);
-
-    for (; s < e; s += line)
-        asm volatile("dc civac, %0" : : "r"(s) : "memory");
-    asm volatile("dsb sy" : : : "memory");
 }
 
 static ssize_t nc_memrw_cache(struct mm_struct *mm, unsigned long addr, char __user *buf,
@@ -1354,50 +1325,6 @@ static ssize_t nc_memread_kernel(struct mm_struct *mm, unsigned long addr, char 
     return copied;
 }
 
-/* 跨进程写：走线性映射的 NC 别名。每页先 dc civac，再 copy_from_user 到别名，
- * 循环结束再 dsb sy。默认只写页表里 present 且可写的叶项，因此不会把只读
- * 代码页/文件页当普通数据页悄悄改掉；MEM_WRITE_F_VMA_UNWRITABLE 可放开。 */
-static ssize_t nc_memwrite(struct mm_struct *mm, unsigned long addr,
-                           const char __user *buf, size_t count, u32 flags)
-{
-    ssize_t copied = 0;
-    int require_write = !(flags & MEM_WRITE_F_VMA_UNWRITABLE);
-
-    while (count > 0) {
-        size_t this_len = size_inside_page(addr, count);
-        unsigned long phys = follow_phys_common(mm, addr, &this_len, require_write);
-        unsigned long virt;
-        size_t failed_len;
-
-        if (phys == ~0UL)
-            break;
-
-        this_len = min(this_len, count);
-        virt = ____phys_to_virt_nc(phys);
-        if (!virt)
-            break;
-
-        if (!(flags & MEM_WRITE_F_SKIP_FLUSH))
-            dcache_civac(phys, this_len);
-
-        failed_len = copy_from_user((void *)virt, buf, this_len);
-        if (failed_len) {
-            copied += this_len - failed_len;
-            break;
-        }
-
-        buf += this_len;
-        addr += this_len;
-        copied += this_len;
-        count -= this_len;
-    }
-
-    if (!(flags & MEM_WRITE_F_SKIP_FLUSH))
-        asm volatile("dsb sy" : : : "memory");
-
-    return copied;
-}
-
 static ssize_t access_remote_vm_nc(pid_t vpid, unsigned long target, char __user *buffer,
                                    size_t count, int write)
 {
@@ -1440,31 +1367,6 @@ static ssize_t access_remote_vm_nc_cache(pid_t vpid, unsigned long target, char 
     }
 
     result = nc_memrw_cache(mm, target, buffer, count, write);
-
-    mmput(mm);
-    put_task_struct(task);
-    return result;
-}
-
-static ssize_t access_remote_vm_nc_write(pid_t vpid, unsigned long target,
-                                         const char __user *buffer,
-                                         size_t count, u32 flags)
-{
-    ssize_t result = -ESRCH;
-    struct task_struct *task;
-    struct mm_struct *mm;
-
-    task = mem_find_get_task(vpid);
-    if (!task)
-        return result;
-
-    mm = get_task_mm(task);
-    if (!mm) {
-        put_task_struct(task);
-        return -EINVAL;
-    }
-
-    result = nc_memwrite(mm, target, buffer, count, flags);
 
     mmput(mm);
     put_task_struct(task);
@@ -1831,15 +1733,91 @@ long mem_read_cache(void __user *arg)
     return 0;
 }
 
-/* ---- mem_write (linearmap NC) ---- */
-
-long mem_write(void __user *arg)
+/* ---- mem_write (GUP) ----
+ *
+ * 和 process_mem.c 里那条受限写通道走同一路线：
+ *   get_user_pages_remote(FOLL_WRITE[|FOLL_FORCE]) + kmap + copy
+ *   → flush_dcache_page / __sync_icache_dcache(可执行页) / set_page_dirty_lock
+ *
+ * 为什么不用"物理页 + 线性映射 NC 别名"直写：那条路会绕过 COW，直接改共享的
+ * 物理页（写只读文件页等于改页缓存，影响所有映射者），而且不刷 I-cache、
+ * 不标脏页。GUP 让内核自己处理 COW 分裂、别名一致性和脏页记账，代价是每页
+ * 一次 get_user_pages 的开销。
+ */
+static ssize_t remote_write(struct mm_struct *mm, unsigned long addr,
+                            const char __user *buffer, size_t size, u32 flags)
 {
-    struct mem_write_req req;
-    ssize_t ret;
+    size_t done = 0;
+    int ret = 0;
+    bool force = (flags & MEM_WRITE_F_VMA_UNWRITABLE) != 0;
+    bool skip_flush = (flags & MEM_WRITE_F_SKIP_FLUSH) != 0;
 
-    if (copy_from_user(&req, arg, sizeof(req)))
-        return -EFAULT;
+    mmap_read_lock(mm);
+    while (done < size) {
+        struct vm_area_struct *vma = find_vma(mm, addr);
+        struct page *page = NULL;
+        unsigned int gup = FOLL_WRITE | (force ? FOLL_FORCE : 0);
+        size_t bytes = min_t(size_t, size - done, PAGE_SIZE - offset_in_page(addr));
+        void *mapped;
+        void *at;
+
+        if (!vma || vma->vm_start > addr ||
+            (vma->vm_flags & (VM_IO | VM_PFNMAP | VM_HUGETLB))) {
+            ret = -EFAULT;
+            break;
+        }
+        /* 默认只写"本来就可写"的映射；要写只读/代码页必须显式带 FORCE 位。 */
+        if (!force &&
+            (!(vma->vm_flags & VM_WRITE) || !(vma->vm_flags & VM_MAYWRITE))) {
+            ret = -EFAULT;
+            break;
+        }
+
+        /* NULL locked：GUP 不能自己丢掉 mmap 锁（否则 vma 失效）。 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+        ret = get_user_pages_remote(mm, addr, 1, gup, &page, NULL);
+#else
+        ret = get_user_pages_remote(mm, addr, 1, gup, &page, NULL, NULL);
+#endif
+        if (ret != 1) {
+            if (ret >= 0)
+                ret = -EFAULT;
+            break;
+        }
+
+        mapped = kmap(page);
+        at = (char *)mapped + offset_in_page(addr);
+        if (copy_from_user(at, buffer + done, bytes)) {
+            kunmap(page);
+            put_page(page);
+            ret = -EFAULT;
+            break;
+        }
+        if (!skip_flush) {
+            /* copy_to_user_page 并非所有 GKI 都导出；这两个导出 helper 走同一条
+             * sync_icache_aliases 路径，覆盖别名一致性与可执行页。 */
+            flush_dcache_page(page);
+            if (vma->vm_flags & VM_EXEC)
+                __sync_icache_dcache(mk_pte(page, vma->vm_page_prot));
+            set_page_dirty_lock(page);
+        }
+        kunmap(page);
+        put_page(page);
+
+        done += bytes;
+        addr += bytes;
+    }
+    mmap_read_unlock(mm);
+
+    return done ? (ssize_t)done : ret;
+}
+
+static long mem_write_do(struct mem_write_req *reqp)
+{
+    struct mem_write_req req = *reqp;
+    struct task_struct *task;
+    struct mm_struct *mm;
+    ssize_t ret;
 
     if (req.size == 0 || req.size > (4 * 1024 * 1024))
         return -EINVAL;
@@ -1850,15 +1828,53 @@ long mem_write(void __user *arg)
     if (req.addr + req.size < req.addr)
         return -EINVAL;
 
-    ret = access_remote_vm_nc_write(req.pid, req.addr,
-                                    (const char __user *)req.buf,
-                                    req.size, req.flags);
+    task = mem_find_get_task(req.pid);
+    if (!task)
+        return -ESRCH;
+    mm = get_task_mm(task);
+    if (!mm) {
+        put_task_struct(task);
+        return -EINVAL;
+    }
+
+    ret = remote_write(mm, req.addr, (const char __user *)(uintptr_t)req.buf,
+                       req.size, req.flags);
+
+    mmput(mm);
+    put_task_struct(task);
+
     if (ret < 0)
         return ret;
     if ((uint64_t)ret != req.size)
         return -EFAULT;
-
     return 0;
+}
+
+long mem_write(void __user *arg)
+{
+    struct mem_write_req req;
+
+    if (copy_from_user(&req, arg, sizeof(req)))
+        return -EFAULT;
+    return mem_write_do(&req);
+}
+
+/* 4 号位的历史兼容入口：结构体沿用 mem_rw_req（pid/addr/size/buf），flags=0。
+ * 编号布局看，4 号空缺且历史上极可能就是 MEM_IOC_WRITE，这里按原样恢复。 */
+long mem_write_legacy(void __user *arg)
+{
+    struct mem_rw_req r;
+    struct mem_write_req w;
+
+    if (copy_from_user(&r, arg, sizeof(r)))
+        return -EFAULT;
+
+    memset(&w, 0, sizeof(w));
+    w.pid  = r.pid;
+    w.addr = r.addr;
+    w.size = r.size;
+    w.buf  = r.buf;
+    return mem_write_do(&w);
 }
 
 long mem_read_kernel(pid_t pid, uint64_t addr, void *buf, size_t size)
