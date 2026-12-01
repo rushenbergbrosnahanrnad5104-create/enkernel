@@ -1096,7 +1096,8 @@ static unsigned long ____phys_to_virt_nc(unsigned long pa)
 #define CONT_PMD_SIZE PMD_SIZE
 #endif
 
-static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, size_t *sz)
+static unsigned long follow_phys_common(struct mm_struct *mm, unsigned long virt,
+                                        size_t *sz, int require_write)
 {
     pgd_t *pgdp = pgd_offset(mm, virt);
 
@@ -1115,6 +1116,8 @@ static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, 
         unsigned long pfn = pud_pfn(*pudp);
         if (!pfn)
             return ~0UL;
+        if (require_write && !pud_write(*pudp))
+            return ~0UL;
         if (sz)
             *sz = PUD_SIZE - (virt & ~PUD_MASK);
         return PFN_PHYS(pfn) | (virt & ~PUD_MASK);
@@ -1131,6 +1134,9 @@ static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, 
         phys_addr_t phys;
 
         if (!pfn)
+            return ~0UL;
+
+        if (require_write && !pmd_write(*pmdp))
             return ~0UL;
 
         if (pmd_cont(*pmdp)) {
@@ -1156,6 +1162,8 @@ static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, 
 
     pte_t *ptep = pte_offset_kernel(pmdp, virt);
     if (!pte_present(*ptep) || !pte_pfn(*ptep))
+        return ~0UL;
+    if (require_write && !pte_write(*ptep))
         return ~0UL;
 
     {
@@ -1184,6 +1192,13 @@ static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, 
             *sz = grp_size - offset;
         return phys;
     }
+}
+
+/* 读路径：只要求页存在（保持原有语义，行为完全不变）。 */
+static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt,
+                                      size_t *sz)
+{
+    return follow_phys_common(mm, virt, sz, 0);
 }
 
 /* ---- nc_memrw + access_remote_vm_nc ---- */
@@ -1238,6 +1253,22 @@ static inline unsigned long dcache_min_line(void)
     unsigned long ctr;
     asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
     return 4UL << ((ctr >> 16) & 0xf);
+}
+
+/* 写路径的 cache 维护：把 phys 覆盖到的 cache 行 clean + invalidate。
+ * 必须在我们写 NC 别名之前做——否则目标 CPU 上残留的脏行会在之后被回写，
+ * 把我们刚写进去的数据盖掉。维护用 cached 别名做 by-VA 操作，
+ * 对 NC 别名做维护没有意义。 */
+static void dcache_civac(unsigned long phys, size_t len)
+{
+    unsigned long line = dcache_min_line();
+    unsigned long va = (unsigned long)phys_to_virt(phys);
+    unsigned long s = va & ~(line - 1);
+    unsigned long e = (va + len + line - 1) & ~(line - 1);
+
+    for (; s < e; s += line)
+        asm volatile("dc civac, %0" : : "r"(s) : "memory");
+    asm volatile("dsb sy" : : : "memory");
 }
 
 static ssize_t nc_memrw_cache(struct mm_struct *mm, unsigned long addr, char __user *buf,
@@ -1323,6 +1354,50 @@ static ssize_t nc_memread_kernel(struct mm_struct *mm, unsigned long addr, char 
     return copied;
 }
 
+/* 跨进程写：走线性映射的 NC 别名。每页先 dc civac，再 copy_from_user 到别名，
+ * 循环结束再 dsb sy。默认只写页表里 present 且可写的叶项，因此不会把只读
+ * 代码页/文件页当普通数据页悄悄改掉；MEM_WRITE_F_VMA_UNWRITABLE 可放开。 */
+static ssize_t nc_memwrite(struct mm_struct *mm, unsigned long addr,
+                           const char __user *buf, size_t count, u32 flags)
+{
+    ssize_t copied = 0;
+    int require_write = !(flags & MEM_WRITE_F_VMA_UNWRITABLE);
+
+    while (count > 0) {
+        size_t this_len = size_inside_page(addr, count);
+        unsigned long phys = follow_phys_common(mm, addr, &this_len, require_write);
+        unsigned long virt;
+        size_t failed_len;
+
+        if (phys == ~0UL)
+            break;
+
+        this_len = min(this_len, count);
+        virt = ____phys_to_virt_nc(phys);
+        if (!virt)
+            break;
+
+        if (!(flags & MEM_WRITE_F_SKIP_FLUSH))
+            dcache_civac(phys, this_len);
+
+        failed_len = copy_from_user((void *)virt, buf, this_len);
+        if (failed_len) {
+            copied += this_len - failed_len;
+            break;
+        }
+
+        buf += this_len;
+        addr += this_len;
+        copied += this_len;
+        count -= this_len;
+    }
+
+    if (!(flags & MEM_WRITE_F_SKIP_FLUSH))
+        asm volatile("dsb sy" : : : "memory");
+
+    return copied;
+}
+
 static ssize_t access_remote_vm_nc(pid_t vpid, unsigned long target, char __user *buffer,
                                    size_t count, int write)
 {
@@ -1365,6 +1440,31 @@ static ssize_t access_remote_vm_nc_cache(pid_t vpid, unsigned long target, char 
     }
 
     result = nc_memrw_cache(mm, target, buffer, count, write);
+
+    mmput(mm);
+    put_task_struct(task);
+    return result;
+}
+
+static ssize_t access_remote_vm_nc_write(pid_t vpid, unsigned long target,
+                                         const char __user *buffer,
+                                         size_t count, u32 flags)
+{
+    ssize_t result = -ESRCH;
+    struct task_struct *task;
+    struct mm_struct *mm;
+
+    task = mem_find_get_task(vpid);
+    if (!task)
+        return result;
+
+    mm = get_task_mm(task);
+    if (!mm) {
+        put_task_struct(task);
+        return -EINVAL;
+    }
+
+    result = nc_memwrite(mm, target, buffer, count, flags);
 
     mmput(mm);
     put_task_struct(task);
@@ -1723,6 +1823,36 @@ long mem_read_cache(void __user *arg)
         return -EINVAL;
 
     ret = access_remote_vm_nc_cache(req.pid, req.addr, (char __user *)req.buf, req.size, 0);
+    if (ret < 0)
+        return ret;
+    if ((uint64_t)ret != req.size)
+        return -EFAULT;
+
+    return 0;
+}
+
+/* ---- mem_write (linearmap NC) ---- */
+
+long mem_write(void __user *arg)
+{
+    struct mem_write_req req;
+    ssize_t ret;
+
+    if (copy_from_user(&req, arg, sizeof(req)))
+        return -EFAULT;
+
+    if (req.size == 0 || req.size > (4 * 1024 * 1024))
+        return -EINVAL;
+    if (req.flags & ~(u32)(MEM_WRITE_F_VMA_UNWRITABLE | MEM_WRITE_F_SKIP_FLUSH))
+        return -EINVAL;
+    if (!req.buf)
+        return -EINVAL;
+    if (req.addr + req.size < req.addr)
+        return -EINVAL;
+
+    ret = access_remote_vm_nc_write(req.pid, req.addr,
+                                    (const char __user *)req.buf,
+                                    req.size, req.flags);
     if (ret < 0)
         return ret;
     if ((uint64_t)ret != req.size)

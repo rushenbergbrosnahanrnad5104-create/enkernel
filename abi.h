@@ -66,6 +66,15 @@
 /* Root-only unload request: restore sysfs, close this last driver handle,
  * then use the normal prepare_unload parameter and delete_module. */
 #define DFM_MODULE_IOC_EXPOSE_UNLOAD _IO('D', 47)
+/* Cross-process write through the linear-map alias. buf is the SOURCE buffer
+ * in the caller. Same 1..4MiB per-call bound as MEM_IOC_READ.
+ * A page that is not resident, or whose leaf entry is read-only, stops the
+ * transfer with -EFAULT unless MEM_WRITE_F_VMA_UNWRITABLE is set.
+ * Cache coherency: the target's dirty lines are cleaned+invalidated before the
+ * store (dc civac) and the store is followed by dsb sy, so the target sees it.
+ * COW/file-backed pages are written THROUGH to the shared page: this modifies
+ * page cache or another process' copy, exactly like /dev/mem would. */
+#define MEM_IOC_WRITE            _IOWR('D', 48, struct mem_write_req)
 
 #define DFM_CAPABILITIES_ABI_VERSION 1U
 #define DFM_CAP_FUTEX_THREADS    (1ULL << 0)
@@ -378,6 +387,18 @@ struct mem_rw_req {
     uint64_t addr;
     uint64_t size;
     uint64_t buf;   /* userland buffer pointer */
+};
+
+/* MEM_IOC_WRITE payload. Kept separate from mem_rw_req so flags can grow
+ * without changing MEM_IOC_READ's encoding. */
+#define MEM_WRITE_F_VMA_UNWRITABLE (1U << 0)  /* also write read-only leaves */
+#define MEM_WRITE_F_SKIP_FLUSH     (1U << 1)  /* caller does its own cache maint */
+struct mem_write_req {
+    int      pid;
+    uint32_t flags;  /* MEM_WRITE_F_*; other bits are rejected */
+    uint64_t addr;   /* target virtual address */
+    uint64_t size;   /* 1..4MiB */
+    uint64_t buf;    /* userland SOURCE pointer */
 };
 
 struct touch_event_req {
