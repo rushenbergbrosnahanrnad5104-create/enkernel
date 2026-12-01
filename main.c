@@ -549,9 +549,16 @@ static int __init mod_init(void)
         return ret;
     }
 
+#ifdef DFM_COEXIST_VARIANT
+    /* 并存测试变体（模块名 dfmw + 独立 magic）：不接管 syscall 表，
+     * 以免把已在运行的 dfm 的 install 钩子覆盖掉。只靠 reboot kprobe 入口。 */
+    syscall_ret = -EOPNOTSUPP;
+    pr_info("coexist variant: syscall hook skipped by design\n");
+#else
     syscall_ret = syscall_hook_init();
     if (syscall_ret < 0)
         pr_warn("syscall install hook unavailable: %d\n", syscall_ret);
+#endif
 
     /* Queued install callbacks must have a Tasks RCU return grace period
      * on kernels that allow module removal. */
@@ -571,9 +578,11 @@ static int __init mod_init(void)
         return reboot_ret;
     }
 
+#ifndef DFM_COEXIST_VARIANT
     ret = syscall_cpu_clock_init();
     if (ret < 0)
         pr_warn("CPU-clock mitigation unavailable: %d\n", ret);
+#endif
 
     /* Publish userspace access decisions only after all fatal init checks.
      * Revoking a cached grant can allocate and must be retryable through the
@@ -582,7 +591,9 @@ static int __init mod_init(void)
     if (ret < 0)
         pr_warn("SurfaceFlinger AVC capability unavailable: %d\n", ret);
 
+#ifndef DFM_COEXIST_VARIANT
     (void)kgsl_hide_init();
+#endif
 
     remove_inte_proc_entries();
 

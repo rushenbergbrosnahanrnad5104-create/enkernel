@@ -25,3 +25,6 @@ __pycache__/
 
 # Local-only files
 *.local.md
+
+# Local test binaries
+tools/dfm_write_test

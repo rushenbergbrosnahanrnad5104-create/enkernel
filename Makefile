@@ -3,6 +3,8 @@ $(MODULE_NAME)-objs := main.o mem.o process_mem.o touch.o touch_v2.o syscall.o k
 obj-m := $(MODULE_NAME).o
 
 ccflags-y += -Wno-unused-function -Wno-declaration-after-statement -Wno-gcc-compat
+# 允许外部注入额外的 -D（用于构建 dfmw 这类并存测试变体）
+ccflags-y += $(DFM_EXTRA_CFLAGS)
 CFLAGS_sf_avc.o += -I$(srctree)/security/selinux/include -I$(srctree)/security/selinux -I$(objtree)/security/selinux
 
 KDIR ?= /lib/modules/$(shell uname -r)/build

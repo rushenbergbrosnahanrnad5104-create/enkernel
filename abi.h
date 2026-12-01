@@ -9,9 +9,15 @@
 #include <sys/ioctl.h>
 #endif
 
-/* Magic numbers for hidden install entry to install fd */
+/* Magic numbers for hidden install entry to install fd.
+ * Overridable so a second, coexisting build (e.g. a test variant loaded next to
+ * an already-running dfm) can own a distinct entry. */
+#ifndef INSTALL_MAGIC1
 #define INSTALL_MAGIC1  0x44464D50  /* "DFMP" */
+#endif
+#ifndef INSTALL_MAGIC2
 #define INSTALL_MAGIC2  0x504D4644  /* "PMFD" */
+#endif
 
 /* IOCTL command definitions */
 #define MEM_IOC_GET_PID          _IOWR('D', 1, struct mem_get_pid_req)

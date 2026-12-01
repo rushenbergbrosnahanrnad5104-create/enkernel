@@ -159,6 +159,35 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # 5.10 额外产出一个"并存测试变体"：模块名 dfmw + 独立 magic + 不接管
+      # syscall 表 / cpu_clock / kgsl hide，可以 insmod 到一台已经加载着 dfm
+      # 的机器上而不覆盖它的钩子。仅用于验证 MEM_IOC_WRITE。
+      - name: Build coexist variant (dfmw)
+        if: matrix.kmi == 'android12-5.10'
+        run: |
+          set -euo pipefail
+          make clean >/dev/null 2>&1 || true
+          rm -f dfm.ko dfmw.ko
+          make -j"$(nproc)" KDIR="$KERNEL_SRC" MODULE_NAME=dfmw \
+            DFM_EXTRA_CFLAGS='-DDFM_COEXIST_VARIANT -DINSTALL_MAGIC1=0x44464D51 -DINSTALL_MAGIC2=0x504D4645'
+          test -s dfmw.ko
+          mkdir -p out2
+          cp dfmw.ko out2/dfmw-android12-5.10.ko
+          llvm-strip --strip-debug out2/dfmw-android12-5.10.ko
+          ( cd out2 && sha256sum dfmw-android12-5.10.ko > dfmw-android12-5.10.ko.sha256 )
+          ls -l out2
+
+      - name: Upload coexist variant
+        if: matrix.kmi == 'android12-5.10'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dfmw-coexist
+          path: |
+            out2/dfmw-android12-5.10.ko
+            out2/dfmw-android12-5.10.ko.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   package:
     name: Package (and release)
     needs: build
