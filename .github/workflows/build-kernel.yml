@@ -1,9 +1,40 @@
-name: Build and release kernel modules
+name: Build dfm.ko (6 KMI)
+
+# 用法：
+#   Actions → 左侧 "Build dfm.ko (6 KMI)" → Run workflow
+#     kmi     = android12-5.10  → 只编一份，用来试水
+#     kmi     = all             → 六个全编
+#     publish = true            → 编完在 Releases 里出一份可下载的资产
+#
+# 也支持 push 到 main 时自动编全部（只在源码 / 构建脚本变化时触发）。
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      kmi:
+        description: "编译哪个 KMI（all = 全部六个）"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - android12-5.10
+          - android13-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+      publish:
+        description: "编译完是否创建 Release"
+        required: true
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+    paths:
+      - "**.c"
+      - "**.h"
+      - "Makefile"
 
 permissions:
   contents: read
@@ -13,20 +44,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build dfm.ko for ${{ matrix.kmi }}
+  # 决定这次要编哪几个 KMI
+  prepare:
+    name: Resolve KMI list
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        run: |
+          set -euo pipefail
+          ALL='["android12-5.10","android13-5.15","android14-6.1","android15-6.6","android16-6.12","android17-6.18"]'
+          SEL="${{ inputs.kmi }}"
+          if [ -z "$SEL" ] || [ "$SEL" = "all" ]; then
+            echo "matrix=$ALL" >> "$GITHUB_OUTPUT"
+            echo "编译全部六个 KMI"
+          else
+            echo "matrix=[\"$SEL\"]" >> "$GITHUB_OUTPUT"
+            echo "只编译 $SEL"
+          fi
+
+  build:
+    name: ${{ matrix.kmi }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        kmi:
-          - android12-5.10
-          - android13-5.15
-          - android14-6.1
-          - android15-6.6
-          - android16-6.12
-          - android17-6.18
+        kmi: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     container:
       image: ghcr.io/ylarod/ddk:${{ matrix.kmi }}-20260828
       options: --privileged
@@ -37,97 +83,118 @@ jobs:
       KMI: ${{ matrix.kmi }}
 
     steps:
-      - name: Checkout source code
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Build kernel module
+      - name: Preflight (容器与内核树)
         run: |
           set -euo pipefail
-          make -j"$(nproc)" KDIR="${KERNEL_SRC:?KERNEL_SRC is not set}"
-          test -s dfm.ko
-
-      - name: Verify required hook implementations
-        run: |
-          set -euo pipefail
-          # The public entry points also exist in unsupported builds. Require
-          # the native handler from the actual Tasks RCU/SRCU implementation.
-          if ! llvm-nm --defined-only dfm.ko | awk '$NF ~ /^cpu_clock_native([.]|$)/ { found = 1 } END { exit !found }'; then
-            echo "CPU-clock implementation missing for $KMI; check Tasks RCU/SRCU configuration" >&2
+          echo "KMI        = $KMI"
+          echo "KERNEL_SRC = ${KERNEL_SRC:-<unset>}"
+          if [ -z "${KERNEL_SRC:-}" ]; then
+            echo "::error::镜像里没有 KERNEL_SRC —— 检查 ddk 镜像标签是否为 $KMI-20260828"
             exit 1
           fi
-          for handler in sf_avc_enter sf_avc_return sf_display_enter sf_display_return; do
-            if ! llvm-nm --defined-only dfm.ko | awk -v handler="$handler" '$NF ~ ("^" handler "([.]|$)") { found = 1 } END { exit !found }'; then
-              echo "SurfaceFlinger AVC handler $handler missing for $KMI; check SELinux/kretprobe configuration" >&2
-              exit 1
+          if [ ! -d "$KERNEL_SRC" ]; then
+            echo "::error::KERNEL_SRC 不是目录: $KERNEL_SRC"
+            exit 1
+          fi
+          echo "kernel     = $(make -s -C "$KERNEL_SRC" kernelversion 2>/dev/null || echo unknown)"
+          echo "nproc      = $(nproc)"
+
+      - name: Build dfm.ko
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" KDIR="$KERNEL_SRC" 2>&1 | tee build.log
+          test -s dfm.ko
+
+      - name: Verify required hooks
+        run: |
+          set -euo pipefail
+          # 这些符号缺失说明该 KMI 的 SELinux/kretprobe/Tasks-RCU 配置不满足，
+          # 编出来的模块是"半可用"的，直接判失败比发出去更好。
+          need="cpu_clock_native sf_avc_enter sf_avc_return sf_display_enter sf_display_return"
+          syms="$(llvm-nm --defined-only dfm.ko | awk '{print $NF}')"
+          miss=0
+          for s in $need; do
+            if printf '%s\n' "$syms" | grep -qE "^${s}([.]|$)"; then
+              echo "ok   $s"
+            else
+              echo "::error::$s 缺失（$KMI）"
+              miss=1
             fi
           done
+          exit $miss
 
-      - name: Prepare kernel artifact
+      - name: Package artifact
         run: |
           set -euo pipefail
           mkdir -p out
-          output="dfm-${KMI}.ko"
-          cp dfm.ko "out/$output"
-          llvm-strip --strip-debug "out/$output"
-          test -s "out/$output"
-          cd out
-          sha256sum "$output" > "$output.sha256"
+          ko="dfm-${KMI}.ko"
+          cp dfm.ko "out/$ko"
+          llvm-strip --strip-debug "out/$ko"
+          test -s "out/$ko"
+          vermagic="$(grep -a -o 'vermagic=[^[:space:]]*' "out/$ko" | head -1 || true)"
+          printf '%s\n' "$vermagic" > "out/dfm-${KMI}.vermagic.txt"
+          ( cd out && sha256sum "$ko" > "$ko.sha256" )
+          {
+            echo "### $KMI"
+            echo ""
+            echo "- vermagic: \`${vermagic:-<unknown>}\`"
+            echo "- size: $(stat -c %s "out/$ko") bytes"
+            echo "- kernel: $(make -s -C "$KERNEL_SRC" kernelversion 2>/dev/null || echo unknown)"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload kernel artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: dfm-kernel-${{ matrix.kmi }}
           path: |
             out/dfm-${{ matrix.kmi }}.ko
             out/dfm-${{ matrix.kmi }}.ko.sha256
+            out/dfm-${{ matrix.kmi }}.vermagic.txt
           if-no-files-found: error
           retention-days: 30
 
   package:
-    name: Package and publish kernel modules
+    name: Package (and release)
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download kernel modules
+      - name: Download all modules
         uses: actions/download-artifact@v4
         with:
           pattern: dfm-kernel-*
           merge-multiple: true
           path: out/modules
 
-      - name: Verify kernel module checksums
+      - name: Verify checksums and compress
         run: |
           set -euo pipefail
           cd out/modules
-          for kmi in android12-5.10 android13-5.15 android14-6.1 android15-6.6 android16-6.12 android17-6.18; do
-            sha256sum --check "dfm-$kmi.ko.sha256"
-          done
-
-      - name: Compress kernel release assets
-        run: |
-          set -euo pipefail
+          for f in *.ko.sha256; do sha256sum --check "$f"; done
+          cd ../..
           python3 - <<'PY'
           from pathlib import Path
           from zipfile import ZIP_DEFLATED, ZipFile
 
           for module in sorted(Path("out/modules").glob("*.ko")):
               archive = Path("out") / f"{module.name}.zip"
-              with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=9) as output:
-                  output.write(module, arcname=module.name)
+              with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=9) as z:
+                  z.write(module, arcname=module.name)
               print(f"{archive.name}: {module.stat().st_size} -> {archive.stat().st_size} bytes")
           PY
           cd out
-          for archive in *.ko.zip; do
-            sha256sum "$archive" > "$archive.sha256"
-          done
+          for a in *.ko.zip; do sha256sum "$a" > "$a.sha256"; done
+          ls -l
 
-      - name: Upload pull request kernel archives
-        if: github.event_name == 'pull_request'
+      - name: Upload combined archive
         uses: actions/upload-artifact@v4
         with:
           name: dfm-kernel-modules
@@ -138,29 +205,27 @@ jobs:
           retention-days: 30
 
       - name: Create draft release
-        if: github.event_name != 'pull_request'
+        if: ${{ inputs.publish == true }}
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          release_name="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-          # Include the run and attempt so same-day builds and retries cannot collide.
-          release_tag="$(date -u -d "$release_name" '+%Y-%m-%d-%H%M%S')-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          release_id="$(
+          name="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          tag="$(date -u -d "$name" '+%Y-%m-%d-%H%M%S')-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          id="$(
             gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
-              -f tag_name="$release_tag" \
+              -f tag_name="$tag" \
               -f target_commitish="$GITHUB_SHA" \
-              -f name="$release_name" \
-              -f body="Built from ${GITHUB_SHA}. Workflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}." \
-              -F draft=true \
-              --jq '.id'
+              -f name="$name" \
+              -f body="Built from ${GITHUB_SHA}. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              -F draft=true --jq '.id'
           )"
-          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
-          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
-      - name: Upload, verify and publish release
-        if: github.event_name != 'pull_request'
+      - name: Upload, verify and publish
+        if: ${{ inputs.publish == true }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -168,20 +233,17 @@ jobs:
           RELEASE_ID: ${{ steps.release.outputs.release_id }}
         run: |
           set -euo pipefail
-          files=(
-            out/*.ko.zip
-            out/*.ko.zip.sha256
-          )
+          files=(out/*.ko.zip out/*.ko.zip.sha256)
           gh release upload "$RELEASE_TAG" "${files[@]}"
 
           assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" \
             --paginate --jq '.[] | [.name, .size] | @tsv')"
           for file in "${files[@]}"; do
-            name="$(basename "$file")"
-            expected_size="$(stat -c %s "$file")"
-            actual_size="$(printf '%s\n' "$assets" | awk -v name="$name" '$1 == name {print $2}')"
-            if [ "$expected_size" -le 0 ] || [ "$actual_size" != "$expected_size" ]; then
-              echo "Release asset missing or size mismatch: $name" >&2
+            n="$(basename "$file")"
+            want="$(stat -c %s "$file")"
+            got="$(printf '%s\n' "$assets" | awk -v n="$n" '$1 == n {print $2}')"
+            if [ "$want" -le 0 ] || [ "$got" != "$want" ]; then
+              echo "::error::资产缺失或大小不符: $n (want=$want got=$got)"
               exit 1
             fi
           done
@@ -189,15 +251,14 @@ jobs:
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
             -F draft=false -f make_latest=true >/dev/null
 
-      - name: Delete incomplete release
-        if: ${{ (failure() || cancelled()) && steps.release.outputs.release_id != '' }}
+      - name: Roll back incomplete release
+        if: ${{ failure() && steps.release.outputs.release_id != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
           RELEASE_ID: ${{ steps.release.outputs.release_id }}
         run: |
           set -euo pipefail
-          # A failed response after publishing must not delete a complete release.
           draft="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.draft')"
           if [ "$draft" = true ]; then
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
