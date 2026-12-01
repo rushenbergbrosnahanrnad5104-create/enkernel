@@ -28,3 +28,4 @@ __pycache__/
 
 # Local test binaries
 tools/dfm_write_test
+tools/sfp_insmod
