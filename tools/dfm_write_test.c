@@ -39,12 +39,16 @@ static int  g_pass, g_fail;
 static void ok(const char *what) { printf("  [PASS] %s\n", what); g_pass++; }
 static void no(const char *what, const char *why) { printf("  [FAIL] %s  (%s)\n", what, why); g_fail++; }
 
-static int dfm_open(void)
+/* 并存变体（dfmw）用另一对 magic，避免和已经加载的 dfm 抢同一个入口。 */
+#define MAGIC_B1 0x44464D51u
+#define MAGIC_B2 0x504D4645u
+
+static int dfm_open_magic(unsigned int m1, unsigned int m2)
 {
     int fd = -1;
     /* 内核侧只校验 current_uid()<=1000，root/system 都能拿到。
      * 真实 reboot(2) 会返回 EINVAL，fd 由 task_work 在返回用户态前写入。 */
-    syscall(__NR_reboot, INSTALL_MAGIC1, INSTALL_MAGIC2, 0, &fd);
+    syscall(__NR_reboot, (long)m1, (long)m2, 0, &fd);
     return fd;
 }
 
@@ -117,24 +121,34 @@ int main(void)
     printf("=== enkernel MEM_IOC_WRITE 验证 ===\n");
     unlink(INFO_PATH);
 
-    int fd = dfm_open();
-    if (fd < 0) {
-        printf("  [FAIL] 拿不到 [dfm] fd：模块未加载，或当前 uid > 1000\n");
-        return 2;
-    }
-    printf("  [ok]   [dfm] fd = %d\n", fd);
+    int fd = -1;
+    const char *which = NULL;
+    static const unsigned int mg[2][2] = {
+        { INSTALL_MAGIC1, INSTALL_MAGIC2 },
+        { MAGIC_B1,       MAGIC_B2       },
+    };
+    static const char *nm[2] = { "dfm", "dfmw(共存变体)" };
+    long probe = -1;
+    int probe_errno = 0;
 
-    /* 能力探测：size=0 时若返回 ENOTTY 说明这版模块没有 MEM_IOC_WRITE */
-    errno = 0;
-    long probe = dfm_write(fd, getpid(), NULL, 0, NULL, 0);
-    if (probe == -1 && errno == ENOTTY) {
-        printf("  [FAIL] 当前加载的模块不支持 MEM_IOC_WRITE（ENOTTY）\n"
-               "         → 设备上跑的还是旧 dfm.ko，需要先换成新编的那份\n");
-        close(fd);
+    for (int i = 0; i < 2; i++) {
+        int cfd = dfm_open_magic(mg[i][0], mg[i][1]);
+        if (cfd < 0) continue;
+        errno = 0;
+        long r = dfm_write(cfd, getpid(), NULL, 0, NULL, 0);   /* size=0 → 校验分支 */
+        int e = errno;
+        if (r == -1 && e == ENOTTY) { close(cfd); continue; }  /* 这版模块没有写接口 */
+        fd = cfd; which = nm[i]; probe = r; probe_errno = e;
+        break;
+    }
+    if (fd < 0) {
+        printf("  [FAIL] 没有可用入口：两对 magic 都试过，拿不到 fd，"
+               "或拿到的模块都不支持 MEM_IOC_WRITE\n"
+               "         → 模块没加载 / 跑的仍是旧版（ENOTTY）\n");
         return 3;
     }
-    printf("  [ok]   模块支持 MEM_IOC_WRITE（size=0 返回 %ld/%s，符合校验分支）\n",
-           probe, strerror(errno));
+    printf("  [ok]   入口=%s fd=%d，提供 MEM_IOC_WRITE（size=0 返回 %ld/%s）\n",
+           which, fd, probe, strerror(probe_errno));
 
     pid_t child = fork();
     if (child == 0) child_main();

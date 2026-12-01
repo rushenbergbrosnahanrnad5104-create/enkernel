@@ -188,6 +188,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # 符号导出探针：每个模块只引用一个内核符号然后在 init 里立刻 -EINVAL，
+      # 自动卸载、不留状态。insmod 的成败直接回答"这个符号能不能被模块解析"。
+      - name: Build symbol export probes
+        if: matrix.kmi == 'android12-5.10'
+        run: |
+          set -euo pipefail
+          mkdir -p outp
+          build_probe() {
+            local name="$1" def="$2"
+            make -C probe clean >/dev/null 2>&1 || true
+            make -C probe KDIR="$KERNEL_SRC" MODULE_NAME="$name" PROBE_CFLAGS="$def" >/dev/null
+            cp "probe/$name.ko" "outp/$name.ko"
+            llvm-strip --strip-debug "outp/$name.ko"
+            echo "built $name ($def)"
+          }
+          build_probe dfm_probe_ksym  -DPROBE_KSYM
+          build_probe dfm_probe_ovr   -DPROBE_OVERRIDE
+          build_probe dfm_probe_kread -DPROBE_KREAD
+          ls -l outp
+
+      - name: Upload symbol probes
+        if: matrix.kmi == 'android12-5.10'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dfm-symbol-probes
+          path: outp/*.ko
+          if-no-files-found: error
+          retention-days: 7
+
   package:
     name: Package (and release)
     needs: build
